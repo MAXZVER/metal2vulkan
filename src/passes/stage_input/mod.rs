@@ -1416,6 +1416,16 @@ pub(super) fn build_stage_input(
                 ctx.interface.push(var);
                 if interface_ty == *pty {
                     bindings.push((*pid, ParamBinding::LoadVar { var, ty: *pty }));
+                } else if matches!(stage, Stage::Vertex) && type_is_f16_scalar_or_vector(&defs, *pty) {
+                    // A 16-bit float attribute declared 32-bit (`vertex_attribute_interface_type`): narrowed at the load.
+                    bindings.push((
+                        *pid,
+                        ParamBinding::LoadVarConverted {
+                            var,
+                            load_ty: interface_ty,
+                            param_ty: *pty,
+                        },
+                    ));
                 } else if matches!(stage, Stage::Vertex)
                     && (type_int_shape(&defs, *pty).is_some()
                         || defs.get(pty).is_some_and(|definition| {
@@ -2295,6 +2305,20 @@ fn buffer_typed_alias_element(defs: &HashMap<Word, Instruction>, ty: Word) -> bo
         && defs
             .get(element)
             .is_some_and(|element| matches!(element.class.opcode, Op::TypeInt | Op::TypeFloat))
+}
+
+/// Whether `ty` is a 16-bit float scalar or a vector of them.
+fn type_is_f16_scalar_or_vector(defs: &HashMap<Word, Instruction>, ty: Word) -> bool {
+    let is_f16 = |id: Word| {
+        defs.get(&id).is_some_and(|d| {
+            d.class.opcode == Op::TypeFloat && d.operands.first() == Some(&Operand::LiteralBit32(16))
+        })
+    };
+    is_f16(ty)
+        || defs.get(&ty).is_some_and(|d| {
+            d.class.opcode == Op::TypeVector
+                && matches!(d.operands.first(), Some(Operand::IdRef(elem)) if is_f16(*elem))
+        })
 }
 
 fn integer_component_width(ctx: &Ctx, ty: Word) -> Option<u32> {

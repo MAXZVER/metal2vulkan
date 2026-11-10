@@ -109,7 +109,8 @@ pub(in crate::passes) fn apply_bindings(
                 load_ty,
                 param_ty,
             } => {
-                // load the 32-bit builtin, then UConvert down to the narrower param int type.
+                // load the 32-bit builtin, then UConvert down to the narrower param int type - or FConvert down to
+                // a 16-bit float param (a `half` vertex attribute fetched as 32-bit floats).
                 let lid = ctx.module.fresh_id();
                 loads.push(Instruction::new(
                     Op::Load,
@@ -117,9 +118,10 @@ pub(in crate::passes) fn apply_bindings(
                     Some(lid),
                     vec![Operand::IdRef(var)],
                 ));
+                let narrow_op = if param_scalar_is_float(ctx, param_ty) { Op::FConvert } else { Op::UConvert };
                 let cid = ctx.module.fresh_id();
                 loads.push(Instruction::new(
-                    Op::UConvert,
+                    narrow_op,
                     Some(param_ty),
                     Some(cid),
                     vec![Operand::IdRef(lid)],
@@ -1347,6 +1349,18 @@ fn scalar_or_vector_component_live(ctx: &Ctx, ty: Word) -> Option<(Word, Option<
         }
         Op::TypeFloat | Op::TypeInt | Op::TypeBool => Some((ty, None)),
         _ => None,
+    }
+}
+
+/// Whether `ty` is a float scalar or a vector of floats.
+fn param_scalar_is_float(ctx: &Ctx, ty: Word) -> bool {
+    match type_def_of(ctx, ty) {
+        Some(def) if def.class.opcode == Op::TypeFloat => true,
+        Some(def) if def.class.opcode == Op::TypeVector => match def.operands.first() {
+            Some(Operand::IdRef(elem)) => is_float_type_live(ctx, *elem),
+            _ => false,
+        },
+        _ => false,
     }
 }
 

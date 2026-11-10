@@ -100,12 +100,60 @@ pub(in crate::passes) fn vertex_attribute_interface_type(
     let Some(name) = vert.and_then(|meta| meta.vertex_input_type(loc)) else {
         return ty;
     };
+    // A 16-bit float attribute is fetched as 32-bit floats and narrowed at the load (`LoadVarConverted`): the vertex
+    // fetch converts every float/normalized format to 32-bit components, and a 16-bit Input variable needs
+    // StorageInputOutput16 - which NVIDIA does not offer - and then reads zeros from an 8-bit UNORM attribute (Skia
+    // Ganesh's `half4 inColor [[attribute(1)]]` over `UChar4Normalized`: Electron's text drew black whatever its colour).
+    if let Some(lanes) = air_half_type_lanes(name) {
+        if let Some(wide) = float32_interface_type_like(ctx, ty, lanes, defs) {
+            return wide;
+        }
+    }
     let Some((bits, signed, lanes)) = air_integer_type_shape(name) else {
         return ty;
     };
     let interface_bits = bits.max(32);
     integer_interface_type_for_shape(ctx, ty, bits, interface_bits, signed, lanes, defs)
         .unwrap_or(ty)
+}
+
+/// `half`, `half2`..`half4` (packed or not): the lane count.
+fn air_half_type_lanes(name: &str) -> Option<u32> {
+    let raw = name.trim();
+    let raw = raw.strip_prefix("packed_").unwrap_or(raw);
+    let rest = raw.strip_prefix("half")?;
+    let lanes = if rest.is_empty() { 1 } else { rest.parse::<u32>().ok()? };
+    (1..=4).contains(&lanes).then_some(lanes)
+}
+
+/// The 32-bit float scalar or vector with `ty`'s lane count, when `ty` is a 16-bit float scalar or vector of `lanes`.
+fn float32_interface_type_like(
+    ctx: &mut Ctx,
+    ty: Word,
+    lanes: u32,
+    defs: &HashMap<Word, Instruction>,
+) -> Option<Word> {
+    let is_f16 = |id: Word| {
+        defs.get(&id).is_some_and(|d| {
+            d.class.opcode == Op::TypeFloat && d.operands.first() == Some(&Operand::LiteralBit32(16))
+        })
+    };
+    if lanes == 1 {
+        return is_f16(ty).then(|| ctx.ty_float());
+    }
+    let def = defs.get(&ty)?;
+    if def.class.opcode != Op::TypeVector || def.operands.get(1) != Some(&Operand::LiteralBit32(lanes)) {
+        return None;
+    }
+    let elem = match def.operands.first()? {
+        Operand::IdRef(elem) => *elem,
+        _ => return None,
+    };
+    if !is_f16(elem) {
+        return None;
+    }
+    let f32_ty = ctx.ty_float();
+    Some(ctx.get_or_create(Op::TypeVector, None, vec![Operand::IdRef(f32_ty), Operand::LiteralBit32(lanes)]))
 }
 
 fn air_integer_type_shape(name: &str) -> Option<(u32, bool, u32)> {

@@ -2384,3 +2384,53 @@ entry:
         tools::spirv_val_bytes(&spv, &tmp).expect("spirv-val");
     }
 }
+
+#[test]
+fn native_vertex_half4_attribute_is_fetched_as_float4_and_narrowed() {
+    // Skia Ganesh: `half4 inColor [[attribute(1)]]` over a UChar4Normalized attribute. A 16-bit Input variable needs
+    // StorageInputOutput16 (NVIDIA has none) and read zeros there: Electron's text drew black (11-10).
+    let ll = r#"
+target triple = "spirv-unknown-vulkan1.2"
+
+define <{ <4 x float>, <4 x half> }> @vertex_half_color(<2 x float> %pos, <4 x half> %color) {
+entry:
+  %x = extractelement <2 x float> %pos, i32 0
+  %y = extractelement <2 x float> %pos, i32 1
+  %v0 = insertelement <4 x float> undef, float %x, i32 0
+  %v1 = insertelement <4 x float> %v0, float %y, i32 1
+  %v2 = insertelement <4 x float> %v1, float 0.000000e+00, i32 2
+  %v3 = insertelement <4 x float> %v2, float 1.000000e+00, i32 3
+  %o0 = insertvalue <{ <4 x float>, <4 x half> }> undef, <4 x float> %v3, 0
+  %o1 = insertvalue <{ <4 x float>, <4 x half> }> %o0, <4 x half> %color, 1
+  ret <{ <4 x float>, <4 x half> }> %o1
+}
+
+!air.vertex = !{!0}
+!0 = !{ptr @vertex_half_color, !1, !4}
+!1 = !{!2, !3}
+!2 = !{!"air.position", !"air.arg_type_name", !"float4"}
+!3 = !{!"air.vertex_output", !"user(locn0)", !"air.arg_type_name", !"half4", !"air.arg_name", !"vcolor"}
+!4 = !{!5, !6}
+!5 = !{i32 0, !"air.vertex_input", !"air.location_index", i32 0, i32 1, !"air.arg_type_name", !"float2", !"air.arg_name", !"pos"}
+!6 = !{i32 1, !"air.vertex_input", !"air.location_index", i32 1, i32 1, !"air.arg_type_name", !"half4", !"air.arg_name", !"color"}
+"#;
+    let tmp = std::env::temp_dir().join(format!("metal2vulkan_probe_half4_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&tmp);
+    let out = crate::translate_sanitized_native(ll, Stage::Vertex, &tmp).expect("translate");
+    let asm = disassemble(&out).expect("disassemble");
+    assert!(asm.contains("OpFConvert"), "{asm}");
+    let module = load_bytes(&out).expect("parse transformed");
+    let input = interface_variable_at_location(&module, StorageClass::Input, 1).expect("location 1 input");
+    let input_ty = variable_pointee_type(&module, input).expect("input pointee type");
+    let def = |id: u32| module.types_global_values.iter().find(|i| i.result_id == Some(id)).cloned();
+    let vec = def(input_ty).expect("input type");
+    assert_eq!(vec.class.opcode, Op::TypeVector, "{asm}");
+    let elem = match vec.operands.first() {
+        Some(Operand::IdRef(e)) => *e,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(def(elem).expect("elem").operands.first(), Some(&Operand::LiteralBit32(32)), "{asm}");
+    if std::process::Command::new("spirv-val").arg("--version").output().is_ok() {
+        tools::spirv_val_bytes(&out, &tmp).expect("spirv-val");
+    }
+}
