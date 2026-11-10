@@ -462,6 +462,15 @@ impl Emitter {
                 self.apply_tir_inst_call_args(inst, "void", &mut call);
                 return self.emit_void_call_body(call, &line, instructions);
             }
+            // Neither ignored, an indirect function-group call, nor a parsed direct call: say why the
+            // call text did not parse (an indirect call through a function pointer names itself), the
+            // way a value call's `value_call_error` does, instead of the opcode-only fall-through below
+            // (a Chromium fragment shader on the work VM refused as "opcode=tail" and nothing more).
+            let text = strip_call_prefix(line).unwrap_or(line);
+            return Err(match crate::native::parse::parse_call(text) {
+                Err(error) => format!("{error} (void call)"),
+                Ok(_) => format!("native emitter: void call parsed but not carried by the typed graph: {line}"),
+            });
         }
         // Every opcode reachable in the graph walk is now typed: this fall-through is measured DEAD
         // (0 hits / 16942 byte-baseline + 0 / 15336 banked, `APV_FALLTHROUGH_PROBE`, removed). Rather than

@@ -851,6 +851,55 @@ declare ptr @air.get_function_pointer_visible_function_table(ptr addrspace(1), i
 }
 
 #[test]
+fn native_empty_asm_compiler_barrier_lowers_to_nothing() {
+    // A Chromium fragment shader on the work VM, 11-10: `asm volatile("")` reached the typed graph walk as a
+    // result-less `tail call` with no callee and was refused ("graph_walk_unmigrated_opcode, opcode=tail") -
+    // every draw with it skipped (Chrome hover highlights, Yandex Music's UI). An empty template with no operands
+    // is a compiler barrier: nothing to emit.
+    let ll = r#"
+target triple = "spirv-unknown-vulkan1.2"
+define void @main(float %x) {
+entry:
+  tail call void asm sideeffect "", ""() #3, !srcloc !41
+  call void asm sideeffect "", "~{memory}"()
+  ret void
+}
+
+attributes #3 = { nounwind }
+!41 = !{i64 1}
+"#;
+    emit_vulkan_spirv(ll).expect("an empty asm barrier lowers to nothing");
+}
+
+#[test]
+fn native_real_inline_asm_is_refused_with_its_text() {
+    // Real target code stays refused - and the refusal says what the call was, not "opcode=tail".
+    let ll = r#"
+target triple = "spirv-unknown-vulkan1.2"
+define void @main(float %x) {
+entry:
+  tail call void asm sideeffect "nop", ""()
+  ret void
+}
+"#;
+    let err = emit_vulkan_spirv(ll).expect_err("non-empty inline asm is refused");
+    assert!(!err.contains("graph_walk_unmigrated_opcode"), "{err}");
+    assert!(err.contains("(void call)"), "{err}");
+}
+
+#[test]
+fn compiler_barrier_asm_shapes() {
+    use crate::native::parse::is_compiler_barrier_asm as b;
+    assert!(b(r#"call void asm sideeffect "", ""() #3, !srcloc !41"#));
+    assert!(b(r#"call void asm sideeffect "", "~{memory}"()"#));
+    assert!(b(r#"call void asm sideeffect "", "~{memory},~{dirflag}"()"#));
+    assert!(!b(r#"call void asm sideeffect "nop", ""()"#));
+    assert!(!b(r#"call void asm sideeffect "", "r"(i32 %x)"#));
+    assert!(!b(r#"call void asm sideeffect "", "=r"()"#));
+    assert!(!b(r#"call void @air.discard_fragment()"#));
+}
+
+#[test]
 fn native_visible_function_reference_fails_before_retry_cascade() {
     let ll = r#"
 target triple = "spirv-unknown-vulkan1.2"

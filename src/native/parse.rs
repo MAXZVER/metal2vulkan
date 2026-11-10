@@ -549,6 +549,9 @@ pub(super) fn is_ignored_call_line(line: &str) -> bool {
     if line.contains("@llvm.lifetime.") {
         return true;
     }
+    if is_compiler_barrier_asm(line) {
+        return true;
+    }
     let Some(open) = line.find('(') else {
         return false;
     };
@@ -560,6 +563,61 @@ pub(super) fn is_ignored_call_line(line: &str) -> bool {
         && split_top_level(args, ',')
             .iter()
             .all(|arg| arg.trim().starts_with("metadata "))
+}
+
+/// `call void asm sideeffect "", "<clobbers>"()` - an EMPTY inline-asm statement with no operands, i.e. a compiler
+/// barrier (`asm volatile("" ::: "memory")`). It emits no instruction; it only orders the source compiler's own
+/// transformations, which are done by the time AIR reaches us, so it lowers to nothing. Only the empty template with
+/// clobber-only constraints (`~{...}`, comma-separated, or none) qualifies: any asm text, an output or an input is real
+/// target code and stays refused. (A Chromium fragment shader on the work VM, 11-10: `tail call void asm sideeffect "",
+/// ""() #3, !srcloc !41` refused every draw that used it - hover highlights and Electron UI.)
+pub(super) fn is_compiler_barrier_asm(call_line: &str) -> bool {
+    let Some(rest) = call_line.trim().strip_prefix("call ") else {
+        return false;
+    };
+    let Some(rest) = rest.trim_start().strip_prefix("void ") else {
+        return false;
+    };
+    let Some(mut rest) = rest.trim_start().strip_prefix("asm ") else {
+        return false;
+    };
+    // Dialect / side-effect keywords before the template.
+    loop {
+        rest = rest.trim_start();
+        let mut stripped = false;
+        for kw in ["sideeffect", "alignstack", "inteldialect", "unwind"] {
+            if let Some(r) = rest.strip_prefix(kw) {
+                if r.starts_with(char::is_whitespace) {
+                    rest = r;
+                    stripped = true;
+                    break;
+                }
+            }
+        }
+        if !stripped {
+            break;
+        }
+    }
+    let Some(rest) = rest.strip_prefix("\"\"") else {
+        return false; // a non-empty template is real code
+    };
+    let Some(rest) = rest.trim_start().strip_prefix(',') else {
+        return false;
+    };
+    let Some(rest) = rest.trim_start().strip_prefix('"') else {
+        return false;
+    };
+    let Some(close) = rest.find('"') else {
+        return false;
+    };
+    let constraints = &rest[..close];
+    let clobbers_only = constraints.is_empty()
+        || constraints
+            .split(',')
+            .all(|c| c.starts_with("~{") && c.ends_with('}') && c.len() > 3);
+    // No operands: the argument list right after the constraint string is empty.
+    let after = rest[close + 1..].trim_start();
+    clobbers_only && after.starts_with("()")
 }
 
 pub(super) fn strip_call_prefix(s: &str) -> Option<&str> {
