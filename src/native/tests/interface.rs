@@ -2420,17 +2420,32 @@ entry:
     let asm = disassemble(&out).expect("disassemble");
     assert!(asm.contains("OpFConvert"), "{asm}");
     let module = load_bytes(&out).expect("parse transformed");
-    let input = interface_variable_at_location(&module, StorageClass::Input, 1).expect("location 1 input");
+    let input =
+        interface_variable_at_location(&module, StorageClass::Input, 1).expect("location 1 input");
     let input_ty = variable_pointee_type(&module, input).expect("input pointee type");
-    let def = |id: u32| module.types_global_values.iter().find(|i| i.result_id == Some(id)).cloned();
+    let def = |id: u32| {
+        module
+            .types_global_values
+            .iter()
+            .find(|i| i.result_id == Some(id))
+            .cloned()
+    };
     let vec = def(input_ty).expect("input type");
     assert_eq!(vec.class.opcode, Op::TypeVector, "{asm}");
     let elem = match vec.operands.first() {
         Some(Operand::IdRef(e)) => *e,
         other => panic!("{other:?}"),
     };
-    assert_eq!(def(elem).expect("elem").operands.first(), Some(&Operand::LiteralBit32(32)), "{asm}");
-    if std::process::Command::new("spirv-val").arg("--version").output().is_ok() {
+    assert_eq!(
+        def(elem).expect("elem").operands.first(),
+        Some(&Operand::LiteralBit32(32)),
+        "{asm}"
+    );
+    if std::process::Command::new("spirv-val")
+        .arg("--version")
+        .output()
+        .is_ok()
+    {
         tools::spirv_val_bytes(&out, &tmp).expect("spirv-val");
     }
 }

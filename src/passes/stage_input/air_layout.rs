@@ -122,7 +122,11 @@ fn air_half_type_lanes(name: &str) -> Option<u32> {
     let raw = name.trim();
     let raw = raw.strip_prefix("packed_").unwrap_or(raw);
     let rest = raw.strip_prefix("half")?;
-    let lanes = if rest.is_empty() { 1 } else { rest.parse::<u32>().ok()? };
+    let lanes = if rest.is_empty() {
+        1
+    } else {
+        rest.parse::<u32>().ok()?
+    };
     (1..=4).contains(&lanes).then_some(lanes)
 }
 
@@ -135,14 +139,17 @@ fn float32_interface_type_like(
 ) -> Option<Word> {
     let is_f16 = |id: Word| {
         defs.get(&id).is_some_and(|d| {
-            d.class.opcode == Op::TypeFloat && d.operands.first() == Some(&Operand::LiteralBit32(16))
+            d.class.opcode == Op::TypeFloat
+                && d.operands.first() == Some(&Operand::LiteralBit32(16))
         })
     };
     if lanes == 1 {
         return is_f16(ty).then(|| ctx.ty_float());
     }
     let def = defs.get(&ty)?;
-    if def.class.opcode != Op::TypeVector || def.operands.get(1) != Some(&Operand::LiteralBit32(lanes)) {
+    if def.class.opcode != Op::TypeVector
+        || def.operands.get(1) != Some(&Operand::LiteralBit32(lanes))
+    {
         return None;
     }
     let elem = match def.operands.first()? {
@@ -153,7 +160,11 @@ fn float32_interface_type_like(
         return None;
     }
     let f32_ty = ctx.ty_float();
-    Some(ctx.get_or_create(Op::TypeVector, None, vec![Operand::IdRef(f32_ty), Operand::LiteralBit32(lanes)]))
+    Some(ctx.get_or_create(
+        Op::TypeVector,
+        None,
+        vec![Operand::IdRef(f32_ty), Operand::LiteralBit32(lanes)],
+    ))
 }
 
 fn air_integer_type_shape(name: &str) -> Option<(u32, bool, u32)> {

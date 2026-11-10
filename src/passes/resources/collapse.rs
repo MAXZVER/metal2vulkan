@@ -118,7 +118,11 @@ pub(in crate::passes) fn apply_bindings(
                     Some(lid),
                     vec![Operand::IdRef(var)],
                 ));
-                let narrow_op = if param_scalar_is_float(ctx, param_ty) { Op::FConvert } else { Op::UConvert };
+                let narrow_op = if param_scalar_is_float(ctx, param_ty) {
+                    Op::FConvert
+                } else {
+                    Op::UConvert
+                };
                 let cid = ctx.module.fresh_id();
                 loads.push(Instruction::new(
                     narrow_op,
@@ -850,8 +854,7 @@ pub(in crate::passes) fn apply_bindings(
                     // Raw-copy ABI (no descriptor): grid X plus the
                     // exact-thread base, one load of the parameter type.
                     let x = if let Some(dispatch_var) = dispatch_var {
-                        let base =
-                            load_kernel_dispatch_component(ctx, &mut loads, dispatch_var, 3);
+                        let base = load_kernel_dispatch_component(ctx, &mut loads, dispatch_var, 3);
                         let absolute = ctx.module.fresh_id();
                         loads.push(Instruction::new(
                             Op::IAdd,
@@ -905,21 +908,26 @@ pub(in crate::passes) fn apply_bindings(
                 // A float member of the AIR struct fed by a half format
                 // converts per lane; anything else loads in its own kind.
                 let member_ty = |member: usize| -> Option<Word> {
-                    defs.get(&value_ty)?.operands.get(member).and_then(
-                        |operand| match operand {
+                    defs.get(&value_ty)?
+                        .operands
+                        .get(member)
+                        .and_then(|operand| match operand {
                             Operand::IdRef(ty) => Some(*ty),
                             _ => None,
-                        },
-                    )
+                        })
                 };
                 let is_f32 = |ty: Word| -> bool {
-                    match defs.get(&ty).map(|d| (d.class.opcode, d.operands.as_slice())) {
+                    match defs
+                        .get(&ty)
+                        .map(|d| (d.class.opcode, d.operands.as_slice()))
+                    {
                         Some((Op::TypeFloat, [Operand::LiteralBit32(32)])) => true,
                         Some((
                             Op::TypeVector,
                             [Operand::IdRef(scalar), Operand::LiteralBit32(_)],
                         )) => matches!(
-                            defs.get(scalar).map(|d| (d.class.opcode, d.operands.as_slice())),
+                            defs.get(scalar)
+                                .map(|d| (d.class.opcode, d.operands.as_slice())),
                             Some((Op::TypeFloat, [Operand::LiteralBit32(32)]))
                         ),
                         _ => false,
@@ -928,8 +936,7 @@ pub(in crate::passes) fn apply_bindings(
                 let f32_ty = ctx.ty_float();
                 let mut members: Vec<Word> = Vec::with_capacity(attrs.len());
                 for (member, attr) in attrs.iter().enumerate() {
-                    let member_f32 =
-                        attr.half && member_ty(member).is_some_and(|ty| is_f32(ty));
+                    let member_f32 = attr.half && member_ty(member).is_some_and(|ty| is_f32(ty));
                     let mut lanes: Vec<Word> = Vec::with_capacity(attr.lanes as usize);
                     for flat in attr.first_member..attr.first_member + attr.lanes {
                         let ptr_ty = ctx.ty_ptr(StorageClass::StorageBuffer, attr.scalar_ty);
@@ -980,9 +987,7 @@ pub(in crate::passes) fn apply_bindings(
                         ));
                         vector
                     } else {
-                        let vector_ty = attr
-                            .vec_ty
-                            .expect("lanes > 1 carry their vector type");
+                        let vector_ty = attr.vec_ty.expect("lanes > 1 carry their vector type");
                         let vector = ctx.module.fresh_id();
                         loads.push(Instruction::new(
                             Op::CompositeConstruct,
