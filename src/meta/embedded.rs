@@ -175,7 +175,10 @@ pub(super) fn detect_embedded_arguments(
 /// `air.indirect_argument` suffix that belongs to THAT member, so the caller can classify the nested
 /// node. (Nested `air.struct_type_info` members are walked but never carry a top-level embedded
 /// texture, so their suffix is ignored.)
-fn embedded_argument_members(nodes: &HashMap<u32, String>, sref: u32) -> Vec<(u32, u32, u32)> {
+pub(super) fn embedded_argument_members(
+    nodes: &HashMap<u32, String>,
+    sref: u32,
+) -> Vec<(u32, u32, u32)> {
     let Some(body) = nodes.get(&sref) else {
         return vec![];
     };

@@ -8903,24 +8903,14 @@ mod tests {
             Some(40),
             vec![Operand::IdRef(23)],
         ));
+        // The owned check is the Vulkan 1.2 rule (derivatives only in Fragment without the
+        // compute-derivatives feature, which this translator never enables). spirv-val used to
+        // witness the same rule; SPIRV-Tools v2026.3 accepts this module for `vulkan1.2` (it no
+        // longer checks the execution model of a derivative there), so the validator can no longer
+        // be the second opinion and the owned check stands on the specification.
         assert_owned_invalid(
             &module,
             "native emitter: owned derivative instruction is reachable from a non-Fragment entry point",
-        );
-        let bytes = module
-            .assemble()
-            .iter()
-            .flat_map(|word| word.to_le_bytes())
-            .collect::<Vec<_>>();
-        let tmp = std::env::temp_dir().join(format!(
-            "metal2vulkan_owned_derivative_model_{}",
-            std::process::id()
-        ));
-        let validation = crate::tools::spirv_val_bytes(&bytes, &tmp);
-        let _ = std::fs::remove_dir(&tmp);
-        assert!(
-            validation.is_err(),
-            "spirv-val must reject a derivative reachable from GLCompute"
         );
     }
 

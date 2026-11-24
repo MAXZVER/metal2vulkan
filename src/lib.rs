@@ -115,6 +115,20 @@ fn lower_async_copy_if_enabled(san_ll: &str) -> Cow<'_, str> {
     native::lower_simdgroup_async_copy(san_ll)
 }
 
+/// The option-selected AIR rewrite that precedes every other lowering: statically addressed
+/// argument-buffer pointers become buffer parameters (see [`meta::embedded_lift`]). Applied before
+/// metadata is parsed, so the translation and its reflection see one program.
+fn lift_embedded_buffers_if_selected<'a>(
+    san_ll: &'a str,
+    options: &passes::TransformOptions,
+) -> Cow<'a, str> {
+    if options.embedded_buffers_as_descriptors {
+        meta::embedded_lift::lift(san_ll)
+    } else {
+        Cow::Borrowed(san_ll)
+    }
+}
+
 fn reject_unsupported_metal_linked_functions(san_ll: &str) -> Result<(), String> {
     if san_ll.contains(".MTL_VISIBLE_FN_REF") || san_ll.contains("!air.visible_function_references")
     {
@@ -424,7 +438,8 @@ fn translate_sanitized_native_with_options_and_layout(
     if env_vars::retry_debug() {
         eprintln!("[retry-debug] translate: AIR pre-lowering start");
     }
-    let lowered = lower_async_copy_if_enabled(san_ll);
+    let lifted = lift_embedded_buffers_if_selected(san_ll, &options);
+    let lowered = lower_async_copy_if_enabled(lifted.as_ref());
     let san_ll = lowered.as_ref();
     if env_vars::retry_debug() {
         eprintln!("[retry-debug] translate: AIR pre-lowering complete");
@@ -596,7 +611,8 @@ pub fn reflect_sanitized(
     stage: passes::Stage,
     options: passes::TransformOptions,
 ) -> Result<reflect::ShaderReflection, String> {
-    let lowered = lower_async_copy_if_enabled(san_ll);
+    let lifted = lift_embedded_buffers_if_selected(san_ll, &options);
+    let lowered = lower_async_copy_if_enabled(lifted.as_ref());
     let san_ll = lowered.as_ref();
     let stage_meta = parse_stage_meta(san_ll, stage);
     let options = options_for_air(san_ll, options)?;
@@ -608,6 +624,7 @@ pub fn reflect_sanitized(
         stage_meta.entry_name.as_deref(),
         &options,
     )?;
+    reflection.adopt_lifted_embedded_buffers(san_ll);
     validate_reflected_runtime_storage_images(&reflection, &options)?;
     reflection.function_constants = meta::parse_function_constants(san_ll);
     reflection.refine_buffer_access_from_entry(san_ll);
@@ -660,7 +677,8 @@ fn translate_sanitized_native_reflected_with_layout(
     options: passes::TransformOptions,
     datalayout: Option<layout::AirDataLayout>,
 ) -> Result<(Vec<u8>, reflect::ShaderReflection), String> {
-    let lowered = lower_async_copy_if_enabled(san_ll);
+    let lifted = lift_embedded_buffers_if_selected(san_ll, &options);
+    let lowered = lower_async_copy_if_enabled(lifted.as_ref());
     let san_ll = lowered.as_ref();
     reject_unsupported_metal_linked_functions(san_ll)?;
     let stage_meta = parse_stage_meta(san_ll, stage);
@@ -674,6 +692,7 @@ fn translate_sanitized_native_reflected_with_layout(
         stage_meta.entry_name.as_deref(),
         &options,
     )?;
+    reflection.adopt_lifted_embedded_buffers(san_ll);
     validate_reflected_runtime_storage_images(&reflection, &options)?;
     reflection.function_constants = meta::parse_function_constants(san_ll);
     reflection.refine_buffer_access_from_entry(san_ll);

@@ -334,6 +334,14 @@ impl DescriptorBindingRange {
 /// Descriptor binding base for `[[buffer(n)]]` resources: the binding is the Metal buffer index `n`
 /// directly (range `0..32`).
 pub const BUFFER_BINDING_BASE: u32 = 0;
+/// Metal location of the first buffer parameter [`crate::meta::embedded_lift`] lifts out of an
+/// argument buffer. Past the Metal ABI's `[[buffer(n)]]` range on purpose: no authored argument and
+/// no vertex buffer can name it.
+pub const EMBEDDED_BUFFER_INDEX_BASE: u32 = 32;
+/// How many lifted buffer parameters one stage may have. They bind from the top of the synthetic
+/// band down, so the translator's own synthesized descriptors (which take the first free binding
+/// from the bottom) keep the rest of it.
+pub const EMBEDDED_BUFFER_INDEX_COUNT: u32 = 16;
 pub const BUFFER_BINDING_RANGE: DescriptorBindingRange =
     DescriptorBindingRange { start: 0, end: 32 };
 /// Descriptor binding base for `[[texture(n)]]` resources: binding = `TEXTURE_BINDING_BASE + n`.
@@ -529,6 +537,18 @@ impl DescriptorLayout {
     }
 
     pub const fn buffer_binding(self, index: u32) -> Option<u32> {
+        if index >= EMBEDDED_BUFFER_INDEX_BASE
+            && index < EMBEDDED_BUFFER_INDEX_BASE + EMBEDDED_BUFFER_INDEX_COUNT
+        {
+            let Some(width) = self.synthetic.len() else {
+                return None;
+            };
+            let slot = index - EMBEDDED_BUFFER_INDEX_BASE;
+            if slot >= width {
+                return None;
+            }
+            return Some(self.synthetic.end - 1 - slot);
+        }
         self.buffers.binding(index)
     }
 
@@ -571,7 +591,9 @@ impl DescriptorLayout {
 }
 
 pub const fn buffer_resource_binding(index: u32) -> Option<u32> {
-    BUFFER_BINDING_RANGE.binding(index)
+    // Through the layout rather than the band, so a lifted argument-buffer field (past the Metal
+    // range) reaches its synthetic binding the same way here as everywhere else.
+    DEFAULT_DESCRIPTOR_LAYOUT.buffer_binding(index)
 }
 
 pub const fn texture_resource_binding(index: u32) -> Option<u32> {
@@ -1450,8 +1472,11 @@ pub struct ResourceBinding {
     /// access qualifier), so a consumer need not re-parse the type name or walk the emitted
     /// `OpTypeImage`. `None` for non-textures / when no type name was carried.
     pub texture_shape: Option<TextureShape>,
-    /// For an `EmbeddedArgBufferTexture`: the arg-buffer argument + offset it was synthesized from.
-    /// `None` for every other binding.
+    /// For an `EmbeddedArgBufferTexture`, an `EmbeddedArgBufferBuffer`, or a `Buffer` lifted out of
+    /// an argument buffer by [`crate::meta::embedded_lift`] (metal index at or past
+    /// [`EMBEDDED_BUFFER_INDEX_BASE`]): the arg-buffer argument + field it stands for. A consumer
+    /// binds a lifted buffer from the resource the guest encoded in that field. `None` for every
+    /// other binding.
     pub embedded_source: Option<EmbeddedArgBuffer>,
     /// Declared or structurally tightened access classification; `None` when AIR does not provide
     /// enough information for a conservative classification.
@@ -2472,7 +2497,50 @@ impl ShaderReflection {
         }
     }
 
+    /// Mark the buffer parameters [`crate::meta::embedded_lift`] made: each becomes a `Buffer` whose
+    /// `embedded_source` names the owner field, and the field's own descriptor-less
+    /// `EmbeddedArgBufferBuffer` entry goes, because the field is now reached through the lifted
+    /// parameter. Fields the pass did not lift keep their entry.
+    pub(crate) fn adopt_lifted_embedded_buffers(&mut self, san_ll: &str) {
+        let lifted = crate::meta::embedded_lift::lifted_fields(san_ll);
+        if lifted.is_empty() {
+            return;
+        }
+        for field in &lifted {
+            let source = EmbeddedArgBuffer {
+                buffer_param_index: field.owner_param,
+                buffer_index: field.owner_location,
+                field_offset: field.field_offset,
+                field_ordinal: field.field_ordinal,
+                argument_index: field.argument_index,
+                resource_buffer_index: Some(field.location),
+            };
+            if let Some(binding) = self
+                .bindings
+                .iter_mut()
+                .find(|b| b.kind == ResourceKind::Buffer && b.metal_index == field.location)
+            {
+                binding.embedded_source = Some(source);
+            }
+            self.bindings.retain(|b| {
+                !(b.kind == ResourceKind::EmbeddedArgBufferBuffer
+                    && b.embedded_source.is_some_and(|s| {
+                        s.buffer_param_index == field.owner_param
+                            && s.field_offset == field.field_offset
+                    }))
+            });
+        }
+    }
+
     pub(crate) fn reconcile_buffer_address_table(&mut self, module: &Module) {
+        // A lifted argument-buffer field binds in the synthetic band too; it is a buffer, not an
+        // address table.
+        let lifted = self
+            .bindings
+            .iter()
+            .filter(|b| b.kind == ResourceKind::Buffer && b.embedded_source.is_some())
+            .filter_map(|b| b.descriptor.map(|d| d.binding))
+            .collect::<std::collections::BTreeSet<_>>();
         let mut declared = module
             .types_global_values
             .iter()
@@ -2480,6 +2548,7 @@ impl ShaderReflection {
             .filter_map(|instruction| instruction.result_id)
             .filter_map(|variable| descriptor_binding_of(module, variable))
             .filter(|binding| self.descriptor_layout.synthetic.contains(*binding))
+            .filter(|binding| !lifted.contains(binding))
             .collect::<Vec<_>>();
         declared.sort_unstable();
         declared.dedup();

@@ -68,6 +68,10 @@ pub struct TransformOptions {
     /// sampler state, but pixel-coordinate samplers require operation-aware shader specialization
     /// to remain legal in Vulkan. Unspecified slots retain ordinary runtime sampling.
     pub runtime_sampler_states: [Option<RuntimeSamplerState>; SAMPLER_ARGUMENT_COUNT_USIZE],
+    /// Lift statically addressed buffer pointers out of argument buffers into buffer parameters
+    /// (see [`crate::meta::embedded_lift`]), so a consumer binds them as descriptors instead of
+    /// dereferencing a device address. Default false: the address lowering is unchanged.
+    pub embedded_buffers_as_descriptors: bool,
     /// Runtime surface format and host features by top-level Metal `[[texture(n)]]` index or
     /// reflected synthetic embedded-texture index. Only storage-image bindings consume these
     /// entries; sampled textures retain their AIR-derived image type.
@@ -87,6 +91,7 @@ impl Default for TransformOptions {
             raster_sample_count: None,
             runtime_sampler_states: [None; SAMPLER_ARGUMENT_COUNT_USIZE],
             runtime_storage_image_states: [None; TEXTURE_ARGUMENT_COUNT_USIZE],
+            embedded_buffers_as_descriptors: false,
         }
     }
 }

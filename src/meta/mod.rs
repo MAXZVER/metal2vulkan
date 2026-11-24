@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 
 mod embedded;
+pub mod embedded_lift;
 mod function_constants;
 mod globals;
 mod intersections;

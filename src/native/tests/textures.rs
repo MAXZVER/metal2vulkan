@@ -2792,9 +2792,22 @@ declare i32 @air.get_num_samples.i32(i32)
         std::process::id()
     ));
     let _ = std::fs::create_dir_all(&tmp);
-    let error = crate::translate_sanitized_native(ll, Stage::Fragment, &tmp)
-        .expect_err("unknown pipeline state must remain unsupported");
-    assert!(error.contains("raster_sample_count"), "{error}");
+    // Unknown pipeline state is not guessed: it becomes the specialization constant the pipeline
+    // sets to its `rasterizationSamples` (25eae19), never a literal.
+    let spv = crate::translate_sanitized_native(ll, Stage::Fragment, &tmp)
+        .expect("translate with the sample count left to the pipeline");
+    let asm = disassemble(&spv).expect("disassemble");
+    assert!(
+        asm.contains(&format!(
+            "SpecId {}",
+            crate::reflect::RASTER_SAMPLE_COUNT_SPEC_ID
+        )),
+        "{asm}"
+    );
+    assert!(
+        asm.lines().any(|line| line.contains("OpSpecConstant")),
+        "{asm}"
+    );
 
     let options = crate::passes::TransformOptions {
         raster_sample_count: Some(4),

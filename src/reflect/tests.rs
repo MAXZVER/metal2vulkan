@@ -1600,7 +1600,12 @@ fn abi_base_constants_are_the_contract() {
     );
 
     assert_eq!(buffer_resource_binding(31), Some(31));
-    assert_eq!(buffer_resource_binding(32), None);
+    // Past the Metal range: the lifted argument-buffer fields, from the top of the synthetic band.
+    assert_eq!(EMBEDDED_BUFFER_INDEX_BASE, 32);
+    assert_eq!(EMBEDDED_BUFFER_INDEX_COUNT, 16);
+    assert_eq!(buffer_resource_binding(32), Some(671));
+    assert_eq!(buffer_resource_binding(47), Some(656));
+    assert_eq!(buffer_resource_binding(48), None);
     assert_eq!(texture_resource_binding(127), Some(159));
     assert_eq!(texture_resource_binding(128), None);
     assert_eq!(storage_texture_resource_binding(127), Some(607));
