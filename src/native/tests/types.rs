@@ -2035,7 +2035,9 @@ declare <4 x float> @air.fast_round.v4f32(<4 x float>)
         .flat_map(|w| w.to_le_bytes())
         .collect::<Vec<_>>();
     let asm = disassemble(&out).expect("disassemble transformed");
-    assert!(asm.contains(" Round "), "{asm}");
+    // Metal rounds a half away from zero; GLSL Round leaves it to the device (NVIDIA / AMD: to even).
+    assert!(!asm.contains(" Round "), "{asm}");
+    assert!(asm.contains(" Trunc ") && asm.contains(" FSign ") && asm.contains("OpSelect"), "{asm}");
     assert!(!asm.contains("OpFunctionCall"), "{asm}");
     if std::process::Command::new("spirv-val")
         .arg("--version")
@@ -2116,7 +2118,7 @@ declare <2 x half> @air.round.v2f16(<2 x half>)
         .collect::<Vec<_>>();
     let asm = disassemble(&out).expect("disassemble transformed");
     assert!(asm.contains("OpFConvert"), "{asm}");
-    assert!(asm.contains(" Round "), "{asm}");
+    assert!(!asm.contains(" Round ") && asm.contains(" Trunc "), "{asm}");
     if std::process::Command::new("spirv-val")
         .arg("--version")
         .output()

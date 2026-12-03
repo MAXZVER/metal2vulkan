@@ -479,6 +479,112 @@ pub(in crate::passes) fn half_glsl_unary(
     ]
 }
 
+/// Metal's `round` (and `fast_round`): the nearest integer, halfway cases away from zero - C's `round`.
+/// GLSL.std.450 `Round` leaves the direction of a .5 to the implementation, and NVIDIA and AMD take the even one
+/// (`round(2.5)` is 2 there and 3 on Apple), so a kernel that rounds sample positions or scaled coordinates reads other
+/// texels. Exact for every finite value: `t = trunc(x)` and `x - t` are exact, so `|x - t| >= 0.5` picks `t + sign(x)`
+/// exactly at and past the half; an infinity or a NaN keeps `t` (the comparison with NaN is false). A half value is
+/// widened to float and the result narrowed (both exact: the result is an integer the half held or its neighbour).
+pub(in crate::passes) fn round_half_away(
+    ctx: &mut Ctx,
+    res: Word,
+    rty: Word,
+    arg: Word,
+) -> Vec<Instruction> {
+    let float_ty = float_equivalent(ctx, rty);
+    let ext = ctx.glsl();
+    let lanes = vector_len(ctx, float_ty);
+    let bool_ty = if lanes == 1 {
+        ctx.ty_bool()
+    } else {
+        ctx.ty_vec_bool(lanes)
+    };
+    let half_scalar = ctx.const_float(0.5);
+    let half = if lanes == 1 {
+        half_scalar
+    } else {
+        splat(ctx, float_ty, half_scalar, lanes)
+    };
+    let mut out = Vec::new();
+    let x = if float_ty == rty {
+        arg
+    } else {
+        let wide = ctx.module.fresh_id();
+        out.push(Instruction::new(
+            Op::FConvert,
+            Some(float_ty),
+            Some(wide),
+            vec![Operand::IdRef(arg)],
+        ));
+        wide
+    };
+    let ext_inst = |op: GLSLstd450, id: Word, a: Word| {
+        Instruction::new(
+            Op::ExtInst,
+            Some(float_ty),
+            Some(id),
+            vec![
+                Operand::IdRef(ext),
+                Operand::LiteralExtInstInteger(op as u32),
+                Operand::IdRef(a),
+            ],
+        )
+    };
+    let t = ctx.module.fresh_id();
+    let frac = ctx.module.fresh_id();
+    let mag = ctx.module.fresh_id();
+    let past_half = ctx.module.fresh_id();
+    let sign = ctx.module.fresh_id();
+    let away = ctx.module.fresh_id();
+    let rounded = if float_ty == rty {
+        res
+    } else {
+        ctx.module.fresh_id()
+    };
+    out.extend([
+        ext_inst(GLSLstd450::Trunc, t, x),
+        Instruction::new(
+            Op::FSub,
+            Some(float_ty),
+            Some(frac),
+            vec![Operand::IdRef(x), Operand::IdRef(t)],
+        ),
+        ext_inst(GLSLstd450::FAbs, mag, frac),
+        Instruction::new(
+            Op::FOrdGreaterThanEqual,
+            Some(bool_ty),
+            Some(past_half),
+            vec![Operand::IdRef(mag), Operand::IdRef(half)],
+        ),
+        ext_inst(GLSLstd450::FSign, sign, x),
+        Instruction::new(
+            Op::FAdd,
+            Some(float_ty),
+            Some(away),
+            vec![Operand::IdRef(t), Operand::IdRef(sign)],
+        ),
+        Instruction::new(
+            Op::Select,
+            Some(float_ty),
+            Some(rounded),
+            vec![
+                Operand::IdRef(past_half),
+                Operand::IdRef(away),
+                Operand::IdRef(t),
+            ],
+        ),
+    ]);
+    if float_ty != rty {
+        out.push(Instruction::new(
+            Op::FConvert,
+            Some(rty),
+            Some(res),
+            vec![Operand::IdRef(rounded)],
+        ));
+    }
+    out
+}
+
 pub(in crate::passes) fn half_abs_pow(
     ctx: &mut Ctx,
     res: Word,

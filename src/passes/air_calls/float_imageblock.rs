@@ -654,7 +654,10 @@ pub(in crate::passes) fn lower_float_math(
     }
     // GLSL.std.450 ext-inst math.
     if let Some(glsl_op) = glsl_extinst(name) {
-        if args.len() == 1 && matches!(glsl_op, GLSLstd450::Round | GLSLstd450::RoundEven) {
+        if args.len() == 1 && glsl_op == GLSLstd450::Round {
+            return Ok(round_half_away(ctx, res, rty, args[0]));
+        }
+        if args.len() == 1 && glsl_op == GLSLstd450::RoundEven {
             return Ok(half_glsl_unary(ctx, glsl_op, res, rty, args[0]));
         }
         if args.len() == 2 && is_air_math(name, "pow") {
