@@ -469,7 +469,9 @@ impl Emitter {
             let text = strip_call_prefix(line).unwrap_or(line);
             return Err(match crate::native::parse::parse_call(text) {
                 Err(error) => format!("{error} (void call)"),
-                Ok(_) => format!("native emitter: void call parsed but not carried by the typed graph: {line}"),
+                Ok(_) => format!(
+                    "native emitter: void call parsed but not carried by the typed graph: {line}"
+                ),
             });
         }
         // Every opcode reachable in the graph walk is now typed: this fall-through is measured DEAD
@@ -1966,6 +1968,12 @@ impl Emitter {
         if matches!(&ptr.value, LlValue::Local(name) if self.unmodeled_pointers.contains(name)) {
             return Ok(());
         }
+        // A wider scalar stored INTO one byte of a fixed byte-array leaf of Function/Private storage names
+        // that byte; its record may carry the object's type as the pointee (a bitcast made for the store),
+        // so this is asked whatever the record says - the helper's own conditions are the contract
+        if self.emit_trailing_byte_array_scalar_store(&object, &ptr, instructions)? {
+            return Ok(());
+        }
         if let Some(pointee) = self.pointer_pointee_for_value(&ptr.value)? {
             let pointee = self.resolve_type(&pointee)?;
             let object_ty = self.resolve_type(&object.ty)?;
@@ -2008,6 +2016,17 @@ impl Emitter {
             }
             if !types_compatible(&pointee, &object_ty)
                 && self.emit_aggregate_prefix_integer_reinterpret_store(
+                    &object,
+                    &ptr,
+                    &object_ty,
+                    &pointee,
+                    instructions,
+                )?
+            {
+                return Ok(());
+            }
+            if !types_compatible(&pointee, &object_ty)
+                && self.emit_first_byte_array_scalar_reinterpret_store(
                     &object,
                     &ptr,
                     &object_ty,
@@ -2670,12 +2689,7 @@ impl Emitter {
             ));
             return Ok(());
         }
-        if self.emit_trailing_byte_array_integer_load(
-            result,
-            &result_ty,
-            &load.ptr,
-            instructions,
-        )? {
+        if self.emit_trailing_byte_array_scalar_load(result, &result_ty, &load.ptr, instructions)? {
             return Ok(());
         }
         if result_ty == LlType::Int(64)
@@ -2729,6 +2743,16 @@ impl Emitter {
                     return Ok(());
                 }
                 if self.emit_byte_array_integer_reinterpret_load(
+                    result,
+                    &pointee,
+                    &result_ty,
+                    &load.ptr,
+                    ptr,
+                    instructions,
+                )? {
+                    return Ok(());
+                }
+                if self.emit_first_byte_array_scalar_reinterpret_load(
                     result,
                     &pointee,
                     &result_ty,

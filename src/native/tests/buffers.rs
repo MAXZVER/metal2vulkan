@@ -7635,6 +7635,123 @@ entry:
     );
 }
 
+/// A `float` loaded through a bitcast of a pointer to `struct { [8 x i8] }` - how Metal Performance Shaders reads a
+/// `simdgroup_matrix`'s storage (`reduce_stitched`) - is the array's first four bytes, little-endian, bitcast to the
+/// float: four byte loads down the struct's leading path, three shifts, three ors, one bitcast. Without this the
+/// emitter refused the whole kernel with "cannot reinterpret load … Struct([Array(Int(8), 8)]) to Float", and every
+/// dispatch of it was dropped.
+#[test]
+fn native_pointer_alias_load_assembles_bytes_of_a_leading_byte_array_into_a_float() {
+    let ll = r#"
+target triple = "spirv-unknown-vulkan1.2"
+%struct.matrix = type { [8 x i8] }
+define float @load_float_from_matrix_storage(ptr %p, i64 %index) {
+entry:
+  %element = getelementptr inbounds [4 x %struct.matrix], ptr %p, i64 0, i64 %index
+  %alias = bitcast ptr %element to ptr
+  %value = load float, ptr %alias, align 8
+  ret float %value
+}
+"#;
+    // the native emit alone: the kernel stage would drop a bare `ptr` parameter (no `air.buffer`) to null
+    let asm = disassemble(&emit_vulkan_spirv(ll).expect("native emit")).expect("disassemble");
+    assert_eq!(asm.matches("OpShiftLeftLogical").count(), 3, "{asm}");
+    assert_eq!(asm.matches("OpBitwiseOr").count(), 3, "{asm}");
+    // the disassembly names types by id: the bitcast's operands are the float type and the assembled integer
+    let bitcast = asm
+        .lines()
+        .find(|line| line.contains("OpBitcast"))
+        .unwrap_or_default()
+        .to_string();
+    let float_type = asm
+        .lines()
+        .find(|line| line.contains("OpTypeFloat 32"))
+        .and_then(|line| line.split_whitespace().next())
+        .unwrap_or_default()
+        .to_string();
+    assert!(
+        float_type.starts_with('%') && bitcast.contains(&float_type),
+        "{asm}"
+    );
+    assert!(!asm.contains("non-bitcastable"), "{asm}");
+}
+
+/// The thread-local half of MPS's `reduce_stitched`: a `[4 x simdgroup_matrix]` is a Private alloca of
+/// `[4 x struct { [8 x i8] }]`, and the kernel reads and writes its words as `float`/`i32` through bitcasts
+/// of (a) the alloca itself, (b) a GEP that names one BYTE of a matrix (`, i32 0, i64 4` = its second word).
+/// (b) is the byte-array leaf of Function storage: the word is assembled from, or split into, the leaf's
+/// bytes through access chains that replay the aggregate path. Before 12-03 the load took integers only
+/// ("cannot reinterpret load ... Struct([Array(Int(8), 8)]) to Float") and the stores fell through to a
+/// word `OpStore` through a byte or struct pointer ("owned Store violates its pointer-pointee and
+/// value-type contract") - the whole kernel was refused, and every dispatch of it with it.
+#[test]
+fn native_private_byte_array_leaf_word_loads_and_stores_any_scalar() {
+    let ll = r#"
+target triple = "air64-apple-macosx15.0.0"
+%struct.matrix = type { [8 x i8] }
+define void @matrix_words(ptr addrspace(1) %out, ptr addrspace(1) %in) {
+entry:
+  %m = alloca [4 x %struct.matrix], align 8
+  %whole = bitcast ptr %m to ptr
+  %seed = load float, ptr addrspace(1) %in, align 4
+  store float %seed, ptr %whole, align 8
+  %second = getelementptr inbounds [4 x %struct.matrix], ptr %m, i64 0, i64 0, i32 0, i64 4
+  %second_alias = bitcast ptr %second to ptr
+  %word = load float, ptr %second_alias, align 4
+  %head = load float, ptr %whole, align 8
+  %sum = fadd float %word, %head
+  store float %sum, ptr %whole, align 8
+  store i32 0, ptr %second_alias, align 4
+  %zero = load float, ptr %second_alias, align 4
+  %result = fadd float %sum, %zero
+  store float %result, ptr addrspace(1) %out, align 4
+  ret void
+}
+
+!air.kernel = !{!0}
+!0 = !{ptr @matrix_words, !1, !2}
+!1 = !{}
+!2 = !{!3, !4}
+!3 = !{i32 0, !"air.buffer", !"air.buffer_size", i32 4, !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"float", !"air.arg_name", !"out"}
+!4 = !{i32 1, !"air.buffer", !"air.buffer_size", i32 4, !"air.location_index", i32 1, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"float", !"air.arg_name", !"in"}
+"#;
+    let spv = emit_vulkan_spirv(ll).expect("native emit");
+    let asm = disassemble(&spv).expect("disassemble");
+    // three 4-byte words assembled (three shifts and ors each); each of the three stores splits its word
+    // (three shifts)
+    assert_eq!(asm.matches("OpShiftLeftLogical").count(), 9, "{asm}");
+    assert_eq!(asm.matches("OpBitwiseOr").count(), 9, "{asm}");
+    assert_eq!(asm.matches("OpShiftRightLogical").count(), 9, "{asm}");
+    assert_eq!(asm.matches("OpBitcast").count(), 5, "{asm}");
+    assert!(asm.matches("OpStore").count() >= 10, "{asm}");
+    assert!(
+        !asm.contains("violates") && !asm.contains("non-bitcastable"),
+        "{asm}"
+    );
+    let tmp = std::env::temp_dir().join(format!(
+        "metal2vulkan_private_byte_array_leaf_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&tmp);
+    let module = load_bytes(&spv).expect("load spv");
+    let out = passes::transform(
+        module,
+        Stage::Kernel,
+        None,
+        None,
+        meta::parse_air_kernel_meta(ll).as_ref(),
+        meta::entry_name(ll, "kernel").as_deref(),
+    )
+    .expect("interface transform")
+    .assemble()
+    .iter()
+    .flat_map(|word| word.to_le_bytes())
+    .collect::<Vec<_>>();
+    let verdict = tools::spirv_val_bytes(&out, &tmp);
+    let _ = std::fs::remove_dir_all(&tmp);
+    verdict.expect("spirv-val");
+}
+
 #[test]
 fn native_pointer_alias_load_packs_wide_byte_vector_as_i64() {
     let ll = r#"

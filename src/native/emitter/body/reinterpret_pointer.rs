@@ -1197,11 +1197,254 @@ impl Emitter {
         Ok(true)
     }
 
-    /// Reconstruct an integer load whose LLVM GEP selects one byte inside a fixed byte-array leaf
+    /// A load of a scalar wider than a byte through a pointer that names an aggregate whose first leaf is a byte
+    /// array: the first `bits / 8` bytes of that array, little-endian.
+    ///
+    /// AIR keeps `simdgroup_matrix` storage as `struct { [8 x i8] }`, and Metal Performance Shaders writes a word
+    /// through a bitcast of one and reads a `float` back through another. The byte-array form above answers a pointer
+    /// whose pointee *is* the array and an integer result; this one walks the aggregate's leading path to the array
+    /// and answers any bitcastable scalar - an integer as assembled, anything else through a bitcast of it.
+    pub(in crate::native::emitter) fn emit_first_byte_array_scalar_reinterpret_load(
+        &mut self,
+        result: Word,
+        pointee: &LlType,
+        result_ty: &LlType,
+        ptr_value: &TypedValue,
+        ptr: Word,
+        instructions: &mut Vec<Instruction>,
+    ) -> Result<bool, String> {
+        if !matches!(pointee, LlType::Array(_, _) | LlType::Struct(_)) {
+            return Ok(false);
+        }
+        let Some((leaf, access_path)) = first_aggregate_leaf(
+            pointee,
+            &|t| matches!(t, LlType::Array(element, _) if **element == LlType::Int(8)),
+            false,
+        ) else {
+            return Ok(false);
+        };
+        let LlType::Array(_, len) = leaf else {
+            return Ok(false);
+        };
+        let Some(result_bits) = bitcast_width(result_ty) else {
+            return Ok(false);
+        };
+        if result_bits % 8 != 0 {
+            return Ok(false);
+        }
+        let byte_count = result_bits / 8;
+        if byte_count == 0 || byte_count > len {
+            return Ok(false);
+        }
+
+        let storage = match self.resolve_type(&ptr_value.ty)? {
+            LlType::Ptr(addrspace) => self.pointer_storage_for(&ptr_value.value, addrspace)?,
+            other => {
+                return Err(format!(
+                    "native emitter: load pointer is not a pointer: {other:?}"
+                ))
+            }
+        };
+        let byte_ptr_ty = self.ptr_type_id(storage, &LlType::Int(8))?;
+        let byte_ty = self.type_id(&LlType::Int(8))?;
+        let int_ty = LlType::Int(result_bits);
+        let int_type = self.type_id(&int_ty)?;
+        let result_type = self.type_id(result_ty)?;
+        let mut acc = None;
+        for byte in 0..byte_count {
+            let mut operands = vec![Operand::IdRef(ptr)];
+            for index in &access_path {
+                operands.push(Operand::IdRef(self.const_uint(*index)?));
+            }
+            operands.push(Operand::IdRef(self.const_uint(byte)?));
+            let byte_ptr = self.fresh();
+            instructions.push(Self::inst(
+                Op::InBoundsAccessChain,
+                Some(byte_ptr_ty),
+                Some(byte_ptr),
+                operands,
+            ));
+            let loaded = self.fresh();
+            instructions.push(Self::inst(
+                Op::Load,
+                Some(byte_ty),
+                Some(loaded),
+                vec![Operand::IdRef(byte_ptr)],
+            ));
+            let term = if result_bits == 8 {
+                loaded
+            } else {
+                let widened = self.fresh();
+                instructions.push(Self::inst(
+                    Op::UConvert,
+                    Some(int_type),
+                    Some(widened),
+                    vec![Operand::IdRef(loaded)],
+                ));
+                if byte == 0 {
+                    widened
+                } else {
+                    let shift = self.const_signed_int(result_bits, i64::from(byte * 8))?;
+                    let shifted = self.fresh();
+                    instructions.push(Self::inst(
+                        Op::ShiftLeftLogical,
+                        Some(int_type),
+                        Some(shifted),
+                        vec![Operand::IdRef(widened), Operand::IdRef(shift)],
+                    ));
+                    shifted
+                }
+            };
+            acc = Some(if let Some(prev) = acc {
+                let combined = self.fresh();
+                instructions.push(Self::inst(
+                    Op::BitwiseOr,
+                    Some(int_type),
+                    Some(combined),
+                    vec![Operand::IdRef(prev), Operand::IdRef(term)],
+                ));
+                combined
+            } else {
+                term
+            });
+        }
+        let acc = acc.ok_or_else(|| {
+            "native emitter: byte-array scalar load produced no accumulator".to_string()
+        })?;
+        if &int_ty == result_ty {
+            instructions.push(Self::inst(
+                Op::CopyObject,
+                Some(int_type),
+                Some(result),
+                vec![Operand::IdRef(acc)],
+            ));
+        } else {
+            instructions.push(Self::inst(
+                Op::Bitcast,
+                Some(result_type),
+                Some(result),
+                vec![Operand::IdRef(acc)],
+            ));
+        }
+        Ok(true)
+    }
+
+    /// The store twin of [`Self::emit_first_byte_array_scalar_reinterpret_load`]: a bitcastable scalar
+    /// stored through a pointer that names an aggregate whose first leaf is a byte array is split
+    /// into its bytes, low first, each stored into the array.
+    pub(in crate::native::emitter) fn emit_first_byte_array_scalar_reinterpret_store(
+        &mut self,
+        object: &TypedValue,
+        ptr: &TypedValue,
+        object_ty: &LlType,
+        pointee: &LlType,
+        instructions: &mut Vec<Instruction>,
+    ) -> Result<bool, String> {
+        if !matches!(pointee, LlType::Array(_, _) | LlType::Struct(_)) {
+            return Ok(false);
+        }
+        let Some((leaf, access_path)) = first_aggregate_leaf(
+            pointee,
+            &|t| matches!(t, LlType::Array(element, _) if **element == LlType::Int(8)),
+            false,
+        ) else {
+            return Ok(false);
+        };
+        let LlType::Array(_, len) = leaf else {
+            return Ok(false);
+        };
+        let Some(object_bits) = bitcast_width(object_ty) else {
+            return Ok(false);
+        };
+        if object_bits % 8 != 0 {
+            return Ok(false);
+        }
+        let byte_count = object_bits / 8;
+        if byte_count == 0 || byte_count > len {
+            return Ok(false);
+        }
+
+        let storage = match self.resolve_type(&ptr.ty)? {
+            LlType::Ptr(addrspace) => self.pointer_storage_for(&ptr.value, addrspace)?,
+            other => {
+                return Err(format!(
+                    "native emitter: store pointer is not a pointer: {other:?}"
+                ))
+            }
+        };
+        let object_id = self.value_id_in(&object.value, &object.ty, instructions)?;
+        let int_ty = LlType::Int(object_bits);
+        let int_type = self.type_id(&int_ty)?;
+        let word = if object_ty == &int_ty {
+            object_id
+        } else {
+            let cast = self.fresh();
+            instructions.push(Self::inst(
+                Op::Bitcast,
+                Some(int_type),
+                Some(cast),
+                vec![Operand::IdRef(object_id)],
+            ));
+            cast
+        };
+        let byte_ty = self.type_id(&LlType::Int(8))?;
+        let byte_ptr_ty = self.ptr_type_id(storage, &LlType::Int(8))?;
+        let ptr_id = self.value_id_in(&ptr.value, &ptr.ty, instructions)?;
+        for byte in 0..byte_count {
+            let value = if object_bits == 8 {
+                word
+            } else {
+                let shifted = if byte == 0 {
+                    word
+                } else {
+                    let shift = self.const_uint(byte * 8)?;
+                    let shifted = self.fresh();
+                    instructions.push(Self::inst(
+                        Op::ShiftRightLogical,
+                        Some(int_type),
+                        Some(shifted),
+                        vec![Operand::IdRef(word), Operand::IdRef(shift)],
+                    ));
+                    shifted
+                };
+                let narrowed = self.fresh();
+                instructions.push(Self::inst(
+                    Op::UConvert,
+                    Some(byte_ty),
+                    Some(narrowed),
+                    vec![Operand::IdRef(shifted)],
+                ));
+                narrowed
+            };
+            let mut operands = vec![Operand::IdRef(ptr_id)];
+            for index in &access_path {
+                operands.push(Operand::IdRef(self.const_uint(*index)?));
+            }
+            operands.push(Operand::IdRef(self.const_uint(byte)?));
+            let byte_ptr = self.fresh();
+            instructions.push(Self::inst(
+                Op::InBoundsAccessChain,
+                Some(byte_ptr_ty),
+                Some(byte_ptr),
+                operands,
+            ));
+            instructions.push(Self::inst(
+                Op::Store,
+                None,
+                None,
+                vec![Operand::IdRef(byte_ptr), Operand::IdRef(value)],
+            ));
+        }
+        Ok(true)
+    }
+
+    /// Reconstruct a scalar load whose LLVM GEP selects one byte inside a fixed byte-array leaf
     /// of Function/Private aggregate storage. Logical SPIR-V cannot widen that leaf pointer or walk
     /// to its sibling bytes with `OpPtrAccessChain`; replay the aggregate path once per byte and
-    /// pack the loads little-endian instead.
-    pub(in crate::native::emitter) fn emit_trailing_byte_array_integer_load(
+    /// pack the loads little-endian instead. The bytes assemble into the integer of the result's width;
+    /// a non-integer result (a `float` read back from a `simdgroup_matrix`'s word, MPS `reduce_stitched`)
+    /// is a bitcast of it - the same `bitcast_width` contract as every other reinterpret here.
+    pub(in crate::native::emitter) fn emit_trailing_byte_array_scalar_load(
         &mut self,
         result: Word,
         result_ty: &LlType,
@@ -1218,10 +1461,11 @@ impl Emitter {
         if !matches!(storage, StorageClass::Function | StorageClass::Private) {
             return Ok(false);
         }
-        let LlType::Int(bits) = self.resolve_type(result_ty)? else {
+        let resolved_result = self.resolve_type(result_ty)?;
+        let Some(bits) = bitcast_width(&resolved_result) else {
             return Ok(false);
         };
-        if bits == 0 || bits % 8 != 0 || provenance.indices.len() < 2 {
+        if !matches!(bits, 16 | 32 | 64) || provenance.indices.len() < 2 {
             return Ok(false);
         }
         let byte_count = bits / 8;
@@ -1245,7 +1489,10 @@ impl Emitter {
 
         let byte_ty = self.type_id(&LlType::Int(8))?;
         let byte_ptr_ty = self.ptr_type_id(storage, &LlType::Int(8))?;
+        let acc_ty = LlType::Int(bits);
+        let acc_ty_id = self.type_id(&acc_ty)?;
         let result_ty_id = self.type_id(result_ty)?;
+        let integer_result = resolved_result == acc_ty;
         let mut acc = None;
         for byte in 0..byte_count {
             let mut indices = provenance.indices.clone();
@@ -1275,7 +1522,7 @@ impl Emitter {
                 let widened = self.fresh();
                 instructions.push(Self::inst(
                     Op::UConvert,
-                    Some(result_ty_id),
+                    Some(acc_ty_id),
                     Some(widened),
                     vec![Operand::IdRef(loaded)],
                 ));
@@ -1288,21 +1535,21 @@ impl Emitter {
                 let shift = self.const_signed_int(bits, i64::from(byte * 8))?;
                 instructions.push(Self::inst(
                     Op::ShiftLeftLogical,
-                    Some(result_ty_id),
+                    Some(acc_ty_id),
                     Some(shifted),
                     vec![Operand::IdRef(widened), Operand::IdRef(shift)],
                 ));
                 shifted
             };
             acc = Some(if let Some(previous) = acc {
-                let combined = if byte + 1 == byte_count {
+                let combined = if byte + 1 == byte_count && integer_result {
                     result
                 } else {
                     self.fresh()
                 };
                 instructions.push(Self::inst(
                     Op::BitwiseOr,
-                    Some(result_ty_id),
+                    Some(acc_ty_id),
                     Some(combined),
                     vec![Operand::IdRef(previous), Operand::IdRef(term)],
                 ));
@@ -1311,12 +1558,134 @@ impl Emitter {
                 term
             });
         }
-        if acc != Some(result) {
+        let acc = acc.expect("positive byte count");
+        if integer_result {
+            if acc != result {
+                instructions.push(Self::inst(
+                    Op::CopyObject,
+                    Some(acc_ty_id),
+                    Some(result),
+                    vec![Operand::IdRef(acc)],
+                ));
+            }
+        } else {
             instructions.push(Self::inst(
-                Op::CopyObject,
+                Op::Bitcast,
                 Some(result_ty_id),
                 Some(result),
-                vec![Operand::IdRef(acc.expect("positive byte count"))],
+                vec![Operand::IdRef(acc)],
+            ));
+        }
+        Ok(true)
+    }
+
+    /// The store twin of [`Self::emit_trailing_byte_array_scalar_load`]: a scalar wider than a byte stored
+    /// through a pointer that names one byte of a fixed byte-array leaf of Function/Private aggregate
+    /// storage is split into its bytes and each is stored to its own byte of the leaf. Asked whatever
+    /// the pointer's recorded pointee is: a bitcast made for the store records the object's type there
+    /// (`store i32 0, ptr %bitcast_of_the_byte_gep`), and the plain `OpStore` would then write a word
+    /// through a byte pointer. The conditions here are the contract - Function/Private storage, a
+    /// provenance of two or more indices whose last names a byte of an `i8` array with room for the
+    /// whole value.
+    pub(in crate::native::emitter) fn emit_trailing_byte_array_scalar_store(
+        &mut self,
+        object: &TypedValue,
+        ptr: &TypedValue,
+        instructions: &mut Vec<Instruction>,
+    ) -> Result<bool, String> {
+        let LlValue::Local(pointer_name) = &ptr.value else {
+            return Ok(false);
+        };
+        let Some(provenance) = self.gep_provenance.get(pointer_name).cloned() else {
+            return Ok(false);
+        };
+        let storage = self.pointer_storage_for(&ptr.value, provenance.addrspace)?;
+        if !matches!(storage, StorageClass::Function | StorageClass::Private) {
+            return Ok(false);
+        }
+        let object_ty = self.resolve_type(&object.ty)?;
+        let Some(bits) = bitcast_width(&object_ty) else {
+            return Ok(false);
+        };
+        if !matches!(bits, 16 | 32 | 64) || provenance.indices.len() < 2 {
+            return Ok(false);
+        }
+        let byte_count = bits / 8;
+        let Some(first_byte) = const_index(provenance.indices.last()) else {
+            return Ok(false);
+        };
+        let parent = self.resolve_type(&gep_pointee(
+            &provenance.source_ty,
+            &provenance.indices[..provenance.indices.len() - 1],
+        )?)?;
+        let LlType::Array(element, length) = parent else {
+            return Ok(false);
+        };
+        if self.resolve_type(&element)? != LlType::Int(8)
+            || first_byte
+                .checked_add(byte_count)
+                .is_none_or(|end| end > length)
+        {
+            return Ok(false);
+        }
+
+        let byte_ty = self.type_id(&LlType::Int(8))?;
+        let byte_ptr_ty = self.ptr_type_id(storage, &LlType::Int(8))?;
+        let int_ty = LlType::Int(bits);
+        let int_type = self.type_id(&int_ty)?;
+        let object_id = self.value_id_in(&object.value, &object.ty, instructions)?;
+        let word = if object_ty == int_ty {
+            object_id
+        } else {
+            let cast = self.fresh();
+            instructions.push(Self::inst(
+                Op::Bitcast,
+                Some(int_type),
+                Some(cast),
+                vec![Operand::IdRef(object_id)],
+            ));
+            cast
+        };
+        for byte in 0..byte_count {
+            let shifted = if byte == 0 {
+                word
+            } else {
+                let shift = self.const_uint(byte * 8)?;
+                let shifted = self.fresh();
+                instructions.push(Self::inst(
+                    Op::ShiftRightLogical,
+                    Some(int_type),
+                    Some(shifted),
+                    vec![Operand::IdRef(word), Operand::IdRef(shift)],
+                ));
+                shifted
+            };
+            let value = self.fresh();
+            instructions.push(Self::inst(
+                Op::UConvert,
+                Some(byte_ty),
+                Some(value),
+                vec![Operand::IdRef(shifted)],
+            ));
+            let mut indices = provenance.indices.clone();
+            let last = indices.last_mut().expect("checked non-empty index path");
+            last.value = LlValue::Int(u64::from(first_byte + byte));
+            let mut operands = vec![Operand::IdRef(provenance.root)];
+            for index in gep_spirv_indices(&indices)? {
+                operands.push(Operand::IdRef(self.value_id(&index.value, &index.ty)?));
+            }
+            let byte_ptr = self.fresh();
+            instructions.push(Self::inst(
+                Op::InBoundsAccessChain,
+                Some(byte_ptr_ty),
+                Some(byte_ptr),
+                operands,
+            ));
+            instructions.push(Self::inst(
+                Op::Store,
+                None,
+                None,
+                vec![Operand::IdRef(byte_ptr), Operand::IdRef(value)],
             ));
         }
         Ok(true)
